@@ -115,8 +115,13 @@ def _acquire_call_server(server_name: str, tool_timeout: float):
         )
     server = _discovery._get_connected_server_for_call(server_name)
     wait = min(5.0, float(tool_timeout or 5.0))
-    if server and (server.session or _loop._wait_for_server_session_ready(server, timeout=wait)):
+    if server and server.session:
         return server, None
+    if server:
+        from tools.mcp.recovery_budget import _recovery_wait
+        with _recovery_wait("session wait", wait) as allowed:
+            if allowed > 0.0 and _loop._wait_for_server_session_ready(server, timeout=allowed):
+                return server, None
     _models._bump_server_error(server_name)
     if server and _loop._signal_reconnect(server):
         return None, tool_error(f"MCP server '{server_name}' transport is down; reconnect requested. Do NOT retry this "
@@ -136,6 +141,21 @@ def _lookup_reconnectable_server(server_name: str, require_loop: bool = False):
         srv = _store.servers.get(_resolve_server_key(server_name))
     ok = srv is not None and hasattr(srv, "_reconnect_event") and (_mcp_loop_running() or not require_loop)
     return srv if ok else None
+
+
+def _budgeted_reconnect_wait(server_name: str, srv: Any, *, op_description: str, timeout: float) -> bool:
+    """Iris fork (T6e): ``_signal_reconnect_and_wait`` clamped to the turn's recovery budget. With the
+    budget spent the reconnect is still signalled (it continues in the background) and nothing waits."""
+    from tools.mcp.recovery_budget import _recovery_wait
+    with _recovery_wait(op_description, timeout) as allowed:
+        if allowed <= 0.0:
+            _loop._signal_reconnect(srv)
+            return False
+        return _loop._signal_reconnect_and_wait(server_name, srv, op_description=op_description, timeout=allowed)
+
+
+_BUDGET_SPENT_MSG = ("MCP server '{s}' is reconnecting; this turn already spent its recovery wait. Do NOT retry "
+                     "this tool now — continue without it or try again in a later turn.")
 
 
 def _retry_once(server_name: str, retry_call, op_description: str, what: str):
@@ -159,14 +179,19 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
     if not _is_auth_error(exc) and not swallowed_401():
         return None
     from tools.mcp.auth.coordinator import get_manager
-    try:
-        recovered = _loop._run_on_mcp_loop(lambda: get_manager().handle_401(server_name, None), timeout=10)
-    except Exception as rec_exc:
-        logger.warning("MCP OAuth '%s': recovery attempt failed: %s", server_name, rec_exc)
-        recovered = False
+    from tools.mcp.recovery_budget import _recovery_wait
+    with _recovery_wait(f"{op_description} OAuth recovery", 10) as allowed:
+        if allowed <= 0.0:
+            # Out of time, not out of credentials: never the needs_reauth answer (Iris fork T6e).
+            return tool_error(_BUDGET_SPENT_MSG.format(s=server_name), server=server_name)
+        try:
+            recovered = _loop._run_on_mcp_loop(lambda: get_manager().handle_401(server_name, None), timeout=allowed)
+        except Exception as rec_exc:
+            logger.warning("MCP OAuth '%s': recovery attempt failed: %s", server_name, rec_exc)
+            recovered = False
     if recovered:
         srv = _lookup_reconnectable_server(server_name)
-        if srv is not None and _loop._signal_reconnect_and_wait(
+        if srv is not None and _budgeted_reconnect_wait(
                 server_name, srv, op_description=f"{op_description} after OAuth recovery", timeout=15):
             _models._reset_server_error(server_name)
         result = _retry_once(server_name, retry_call, op_description, "auth recovery")
@@ -239,7 +264,7 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
         return None
     srv = _lookup_reconnectable_server(server_name, require_loop=True)
     if call_may_have_side_effects:
-        reconnected = srv is not None and _loop._signal_reconnect_and_wait(
+        reconnected = srv is not None and _budgeted_reconnect_wait(
             server_name, srv, op_description=f"{op_description} (write, no auto-retry)", timeout=15)
         if reconnected:
             _models._reset_server_error(server_name)
@@ -255,7 +280,7 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
         return None
     logger.info("MCP server '%s': %s failed with session-expired error (%s); signalling transport reconnect "
                 "and retrying once.", server_name, op_description, exc)
-    if not _loop._signal_reconnect_and_wait(server_name, srv, op_description=op_description, timeout=15):
+    if not _budgeted_reconnect_wait(server_name, srv, op_description=op_description, timeout=15):
         logger.warning("MCP server '%s': reconnect did not ready within 15s after session-expired error; "
                        "falling through to error response.", server_name)
         return None
@@ -286,7 +311,7 @@ def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry
         logger.info("MCP server '%s': %s found the stdio subprocess dead (%s); %s.",
                     server_name, op_description, exc, action)
         if _mcp_loop_running():
-            reconnected = _loop._signal_reconnect_and_wait(
+            reconnected = _budgeted_reconnect_wait(
                 server_name, srv, op_description=op_description, timeout=_models._STDIO_RESPAWN_WAIT_SEC)
         else:
             _loop._signal_reconnect(srv)
