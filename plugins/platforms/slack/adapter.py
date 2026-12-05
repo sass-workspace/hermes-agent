@@ -6043,6 +6043,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             if click_key in self._agent_reply_dispatched:
                 logger.debug("[Slack] Duplicate agent-reply click ignored: %s", click_key)
                 return
+            # The card itself remembers a click (the context line appended below), so a click after a
+            # gateway restart, when the in-memory set is empty, is refused too (Codex 2026-12-05).
+            _label = ((action.get("text") or {}).get("text") or (option.get("text") or {}).get("text")
+                      or "Auswahl").strip()
+            if any(f"→ *{_label}* ·" in str(el.get("text") or "")
+                   for b in (message.get("blocks") or []) if isinstance(b, dict) and b.get("type") == "context"
+                   for el in (b.get("elements") or []) if isinstance(el, dict)):
+                logger.debug("[Slack] Agent-reply card already carries this click: %s", click_key)
+                return
             self._agent_reply_dispatched[click_key] = True
             if len(self._agent_reply_dispatched) > self._AGENT_REPLY_DISPATCHED_MAX:
                 for stale in list(self._agent_reply_dispatched)[: self._AGENT_REPLY_DISPATCHED_MAX // 2]:
@@ -6077,6 +6086,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             await self.handle_message(MessageEvent(
                 text=value, message_type=MessageType.TEXT, source=source, raw_message=body,
                 message_id=str(action.get("action_ts") or msg_ts),
+                # A card button is the agent's text, not the person typing: it never runs a gateway
+                # command (/approve, /stop, ...) or answers a pending approval/clarify by its words.
+                # Approvals are answered only on their own request-bound cards (Codex 2026-12-05).
+                allow_gateway_control=False,
                 # No metadata: native admission refuses any non-WhatsApp event that carries some
                 # ("invalid_params"), so the click never reached the agent. Team, channel and
                 # thread are on ``source`` already.

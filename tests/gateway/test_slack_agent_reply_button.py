@@ -319,3 +319,27 @@ async def test_an_answer_without_is_mpim_is_unknown_and_not_cached():
     client.conversations_info = AsyncMock(return_value={"ok": True, "channel": {"is_mpim": False}})
     await adapter._handle_agent_reply_action(AsyncMock(), *_click_body(value="nochmal"))
     adapter.handle_message.assert_awaited_once()
+
+
+class TestAgentReplyButtonNeverControlsTheGateway:
+    """Codex 2026-12-05: a generic reply button must not resolve the pending approval with its text."""
+
+    @pytest.mark.asyncio
+    async def test_a_slash_command_button_is_conversation_text_only(self):
+        adapter, _client = _make_adapter()
+        body, action = _click_body()
+        action["value"] = "/approve"
+        await adapter._handle_agent_reply_action(AsyncMock(), body, action)
+        event = adapter.handle_message.await_args.args[0]
+        assert event.allow_gateway_control is False
+        assert not event.is_command()
+
+    @pytest.mark.asyncio
+    async def test_a_card_that_already_carries_the_click_is_refused_after_a_restart(self):
+        adapter, _client = _make_adapter()
+        body, action = _click_body()
+        label = action["text"]["text"]
+        body["message"]["blocks"].append({"type": "context", "elements": [
+            {"type": "mrkdwn", "text": f"→ *{label}* · von Matien"}]})
+        await adapter._handle_agent_reply_action(AsyncMock(), body, action)
+        adapter.handle_message.assert_not_awaited()
