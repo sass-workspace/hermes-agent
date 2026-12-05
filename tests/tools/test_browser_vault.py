@@ -1844,6 +1844,139 @@ class TestTwoFactor:
             assert out["error_type"] == "fill_not_written"
         assert page["stamped"] is False
 
+    def _mail_case(self, store, monkeypatch, tmp_path, page="https://billflow.test/verify", output="482913", origin="https://billflow.test"):
+        """A headless run (no prompt), a login without a TOTP seed, the host's mail command configured."""
+        from tools import browser_vault_tool
+
+        meta = store.add_item("login", "billflow", {"identifier_type": "email", "identifier": "ms@example.com", "password": "pw"},
+                              origin=origin)
+        script = tmp_path / "mail-code"
+        script.write_text("#!/bin/sh\necho \"$@\" > " + str(tmp_path / "args") + "\necho " + output + "\n")
+        script.chmod(0o700)
+        monkeypatch.setenv("HERMES_VAULT_MAIL_CODE_COMMAND", str(script))
+        controls = [{"index": 0, "type": "text", "name": "code", "label": "Security code", "autocomplete": "one-time-code"}]
+        seen = {}
+
+        def fake_secret(task_id, expr):
+            seen["expr"] = expr
+            return {"success": True, "result": json.dumps({"filled": 1})}
+
+        with patch("agent.vault_store.get_vault_store", return_value=store), \
+             patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None), \
+             patch.object(browser_vault_tool, "_eval_js",
+                          side_effect=lambda t, e: {"success": True, "result": json.dumps(controls) if "querySelectorAll" in e else page}), \
+             patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_secret):
+            raw = browser_vault_tool.browser_vault_enter_code(meta.id, task_id="t")
+        args = (tmp_path / "args").read_text().split() if (tmp_path / "args").exists() else []
+        return json.loads(raw), raw, seen, args
+
+    def test_a_routed_profile_never_gets_the_launch_profiles_mail_command(self, monkeypatch):
+        from agent import secret_scope
+        from tools import browser_vault_tool
+        monkeypatch.setenv("HERMES_VAULT_MAIL_CODE_COMMAND", "/launch/helper")
+        monkeypatch.setattr(secret_scope, "get_secret", lambda name, default=None: default)  # routed miss
+        assert browser_vault_tool._mail_code_command() == ""
+
+        def unscoped(name, default=None):
+            raise RuntimeError("unscoped under multiplexing")
+        monkeypatch.setattr(secret_scope, "get_secret", unscoped)
+        assert browser_vault_tool._mail_code_command() == "", "an unscoped read fails closed"
+
+    def test_the_helper_gets_a_minimal_environment(self, monkeypatch):
+        from tools import browser_vault_tool
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-leak")
+        env = browser_vault_tool._mail_code_env()
+        assert "OPENAI_API_KEY" not in env and env.get("PATH")
+
+    def test_a_helper_timeout_gives_the_resend_guidance(self, store, monkeypatch, tmp_path):
+        import subprocess as _sp
+        from tools import browser_vault_tool
+
+        def timeout(*a, **k):
+            raise _sp.TimeoutExpired("helper", 150)
+        monkeypatch.setattr(browser_vault_tool.subprocess, "run", timeout)
+        out, raw, seen, args = self._mail_case(store, monkeypatch, tmp_path)
+        assert not out["success"] and out["error_type"] == "no_mail_code"
+
+    def test_a_mailed_code_is_fetched_by_the_host_command_and_never_shown(self, store, monkeypatch, tmp_path):
+        out, raw, seen, args = self._mail_case(store, monkeypatch, tmp_path)
+        assert out["success"] and out["source"] == "mail"
+        assert '"value": "482913"' in seen["expr"] and "482913" not in raw
+        assert args[:4] == ["--origin", "https://billflow.test", "--to", "ms@example.com"] and args[4] == "--since"
+        assert args[6] == "--profile"  # the host decides per bot whether it may get emailed codes
+
+    def test_no_mail_code_for_a_page_the_login_isnt_bound_to(self, store, monkeypatch, tmp_path):
+        out, raw, seen, args = self._mail_case(store, monkeypatch, tmp_path, page="https://evil.test/verify")
+        # Upstream now refuses a saved login's code on a foreign page before any code source runs.
+        assert not out["success"] and out["error_type"] == "origin_mismatch"
+        assert args == [] and "expr" not in seen  # the command was never asked
+
+    def test_command_output_that_isnt_a_code_is_ignored(self, store, monkeypatch, tmp_path):
+        out, raw, seen, args = self._mail_case(store, monkeypatch, tmp_path, output="'not a code; rm -rf'")
+        assert not out["success"] and "expr" not in seen
+        assert out["error_type"] == "no_mail_code" and "Resend" in out["error"]
+
+    def test_a_mail_miss_on_a_chat_surface_asks_the_user_for_the_code(self, store, monkeypatch, tmp_path):
+        """Slack installs only the code prompt (no unlock prompt): after a mail miss the user is
+        asked, not told to press Resend (upstream keyed can_prompt_here on the callback, M8)."""
+        from agent.vault_backends import unlock
+        from approval import context as approval_context
+        asked = []
+        monkeypatch.setattr(approval_context, "_no_user_can_answer", lambda: False)
+        unlock.set_unlock_prompt_callback(None) if hasattr(unlock, "set_unlock_prompt_callback") else None
+        unlock.set_code_prompt_callback(lambda site, hint: asked.append(site) or "135790")
+        try:
+            out, raw, seen, args = self._mail_case(store, monkeypatch, tmp_path, output="'no code'")
+        finally:
+            unlock.set_code_prompt_callback(None)
+        assert asked, "the code prompt was never offered"
+        assert out["success"] and out["source"] == "user" and "135790" not in raw
+
+    def test_a_code_only_login_needs_the_flag_and_has_no_password(self, store):
+        with pytest.raises(VaultError):
+            store.add_item("login", "x", {"identifier_type": "email", "identifier": "a@b.c"}, origin="https://a.test")
+        meta = store.add_item("login", "access", {"identifier_type": "email", "identifier": "ms@example.com", "code_only": True},
+                              origin="https://team.cloudflareaccess.com")
+        assert store.get_meta(meta.id).code_only and store.get_meta(meta.id).to_dict()["code_only"] is True
+        assert "password" not in store.resolve_secret(meta.id)
+        both = store.add_item("login", "pw", {"identifier_type": "email", "identifier": "a@b.c", "password": "pw",
+                                              "code_only": True}, origin="https://a.test")
+        assert not store.get_meta(both.id).code_only, "a password wins"
+
+    def test_filling_a_code_only_login_says_what_to_do_and_starts_the_mail_window(self, store):
+        from tools import browser_vault_tool
+        meta = store.add_item("login", "access", {"identifier_type": "email", "identifier": "ms@example.com", "code_only": True},
+                              origin="https://team.cloudflareaccess.com")
+        with patch("agent.vault_store.get_vault_store", return_value=store), \
+             patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: "https://team.cloudflareaccess.com"), \
+             patch.object(browser_vault_tool, "_eval_js_secret", side_effect=AssertionError("nothing may be filled")):
+            out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t9"))
+            listed = json.loads(browser_vault_tool.browser_vault_list())
+        assert out["success"] and out["code_only"] and "action=enter_code" in out["next"]
+        assert ("t9", meta.id) in browser_vault_tool._LAST_FILL
+        assert any(i.get("sign_in", "").startswith("code") for i in listed["items"])
+
+    def test_a_field_that_says_only_code_is_a_code_field_but_promo_and_postal_are_not(self):
+        from agent.vault_login_classifier import LoginControl, classify_otp_controls
+
+        def is_code(**kw):
+            base = {"index": 0, "type": "text", "name": "", "label": "", "autocomplete": ""}
+            return bool(classify_otp_controls([LoginControl.from_dict({**base, **kw})]))
+        assert is_code(name="code code", label="Code   000000 ", autocomplete="off")  # Cloudflare Access (label + placeholder)
+        assert is_code(name="x", label="Bestätigungscode")
+        assert is_code(name="pin", label="")
+        assert not is_code(name="promo_code", label="Promo code")
+        assert not is_code(name="postal_code", label="Postal code")
+        assert not is_code(name="code", label="Discount code")
+        assert not is_code(name="code", label="Code", type="email")
+
+    def test_without_the_command_nothing_changes(self, store, monkeypatch, tmp_path):
+        from tools import browser_vault_tool
+        monkeypatch.delenv("HERMES_VAULT_MAIL_CODE_COMMAND", raising=False)
+        meta = store.add_item("login", "x", {"identifier_type": "email", "identifier": "a@b.c", "password": "pw"},
+                              origin="https://billflow.test")
+        assert browser_vault_tool._mail_code(meta.id, store.get_meta(meta.id), "https://billflow.test", "t") is None
+
     def test_without_a_key_the_user_is_asked_and_split_boxes_get_one_digit_each(self, store):
         from agent.vault_backends import unlock as unlock_mod
         from tools import browser_vault_tool

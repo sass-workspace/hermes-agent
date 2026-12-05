@@ -65,7 +65,7 @@ _registry_lock = threading.Lock()
 
 def _human_wait_seconds(wait_key: Optional[str]) -> float:
     try:
-        from tools.approval_human_wait import human_wait_seconds
+        from approval.human_wait import human_wait_seconds
         return float(human_wait_seconds(wait_key))
     except Exception:
         return 0.0
@@ -91,7 +91,7 @@ def start_turn(turn_id: str) -> None:
                 _records.move_to_end(turn_id)
                 return
         try:
-            from tools.approval_context import get_current_session_key
+            from approval.context import get_current_session_key
             wait_key: Optional[str] = get_current_session_key()
         except Exception:
             wait_key = None

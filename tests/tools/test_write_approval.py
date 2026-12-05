@@ -443,7 +443,7 @@ def no_session_env(monkeypatch):
 
 def test_staged_record_names_the_bound_session_and_chat(hermes_home, no_session_env):
     from tools import write_approval as wa
-    from tools.approval_context import reset_current_observability_context, set_current_observability_context
+    from approval.context import reset_current_observability_context, set_current_observability_context
 
     tokens = set_current_observability_context(turn_id="t1", tool_call_id="c1", session_id="sess-chat-1")
     try:
@@ -510,7 +510,7 @@ def test_staged_record_from_the_review_fork_is_background_review(hermes_home, no
 
 def test_memory_tool_staging_records_its_source(hermes_home, no_session_env, monkeypatch):
     """The real staging path (memory tool, headless) writes the keys."""
-    from tools.approval_context import reset_current_observability_context, set_current_observability_context
+    from approval.context import reset_current_observability_context, set_current_observability_context
     from tools.memory_tool import MemoryStore, memory_tool
     from tools import write_approval as wa
 
@@ -568,5 +568,5 @@ def test_inline_memory_write_names_the_agents_session(hermes_home, no_session_en
     assert out.get("staged") is True, out
     [record] = wa.list_pending("memory")
     assert record["session_id"] == "reviewed-chat-7"
-    from tools.approval_context import get_current_session_id
+    from approval.context import get_current_session_id
     assert get_current_session_id() == ""  # unbound again after the call

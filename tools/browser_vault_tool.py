@@ -31,14 +31,16 @@ autofill (kernel-login-autofill.ts / fill_from_vault.ts).
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import logging
+import subprocess
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Dict, Generator, Optional, Tuple
 
 from agent.vault_store import normalize_origin
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
@@ -251,6 +253,12 @@ def _ensure_supervisor(task_id: str):
     from browser.session_cdp import get_dialog_policy_config, resolve_cdp_override
 
     cdp_url = str(session_for_task(task_id).get("cdp_url") or "")
+    if not cdp_url:
+        # Iris fork: bot profiles disable browser_exec (it runs model Python as the gateway's user) and
+        # browse their own Chrome with browser_cdp on ``browser.cdp_url``. Attach the supervisor there,
+        # so the vault fills over the same socket path as a browser_exec session.
+        from browser.session_cdp import get_cdp_override_raw
+        cdp_url = get_cdp_override_raw()
     if not cdp_url:
         return None
     policy, timeout_s = get_dialog_policy_config()
@@ -506,6 +514,9 @@ def browser_vault_list() -> str:
             if meta.identifier:
                 entry["identifier"] = meta.identifier
                 entry["identifier_type"] = meta.identifier_type
+            if getattr(meta, "code_only", False):  # Iris fork
+                entry["sign_in"] = ("code: no password. Type the identifier, ask the site to send a code, then call "
+                                    "browser_vault action=enter_code with this handle")
             items.append(entry)
     out: dict[str, Any] = {"success": True, "items": items}
     if not items:
@@ -627,6 +638,72 @@ _TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*
                                   "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i]")
 
 
+# ---------------------------------------------------------------------------
+# Iris fork: codes a site emails, fetched by the host (HERMES_VAULT_MAIL_CODE_COMMAND)
+# ---------------------------------------------------------------------------
+
+# When a login was last filled, per task and handle: a mailed code must have arrived after it.
+_LAST_FILL: Dict[Tuple[str, str], float] = {}
+_MAIL_CODE = re.compile(r"[A-Za-z0-9]{4,10}")
+# The host's mail command answered without a code for this task and handle (no new mail).
+_MAIL_MISSED: set = set()
+
+
+def _mail_code_command() -> str:
+    """The host's mail-code command, read through the calling profile's secret scope only: under
+    multiplexing a routed profile without its own ``HERMES_VAULT_MAIL_CODE_COMMAND`` gets none (never
+    the launch profile's), and an unscoped read fails closed. Each profile opts in in its own ``.env``."""
+    try:
+        from agent.secret_scope import get_secret
+        return str(get_secret("HERMES_VAULT_MAIL_CODE_COMMAND", "") or "").strip()
+    except Exception:  # unscoped under multiplexing: no mail codes rather than another profile's helper
+        return ""
+
+
+def _mail_code_env() -> dict:
+    """A minimal environment for the host helper: never the gateway's (provider keys, other profiles'
+    values under multiplexing). The helper reads its own mailbox credentials from its own files."""
+    return {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME")}
+
+
+def _mail_code(handle: str, meta: Any, origin: str, task_id: str) -> Optional[str]:
+    """A code the site emailed, fetched by the host's own command (``HERMES_VAULT_MAIL_CODE_COMMAND``,
+    e.g. Iris' ``iris-mail-code``). Only for a login bound to exactly this origin, only mail that
+    arrived after this login was filled (else the last 10 minutes), only the login's own address.
+    The command runs on the host, not in the agent's terminal; the code never enters the conversation."""
+    command = _mail_code_command()
+    if not command or meta is None or getattr(meta, "kind", "") != "login":
+        return None
+    allowed = list(getattr(meta, "allowed_origins", ()) or ()) or ([str(meta.origin)] if meta.origin else [])
+    if origin not in allowed:
+        return None
+    since = _LAST_FILL.get((task_id, handle), time.time() - 600) - 30
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        profile = get_active_profile_name()
+    except Exception:
+        profile = ""
+    try:
+        done = subprocess.run([command, "--origin", origin, "--to", str(meta.identifier or ""), "--since", str(int(since)),
+                               "--profile", profile],
+                              capture_output=True, text=True, timeout=150, stdin=subprocess.DEVNULL,
+                              env=_mail_code_env())
+    except subprocess.TimeoutExpired:
+        # The helper waited and no code mail came: the same Resend guidance as an empty answer.
+        logger.warning("vault: the mail code command didn't answer in time")
+        _MAIL_MISSED.add((task_id, handle))
+        return None
+    except OSError:
+        logger.warning("vault: the mail code command could not run")
+        return None
+    code = (done.stdout or "").strip()
+    if done.returncode != 0 or not _MAIL_CODE.fullmatch(code):
+        _MAIL_MISSED.add((task_id, handle))
+        return None
+    _MAIL_MISSED.discard((task_id, handle))
+    return code
+
+
 def _saved_login(handle: str) -> tuple[Any, Any]:
     """(backend, meta) for a vault handle, or (None, None) when nothing is saved under it (or its manager is
     locked): enter_code then asks the user instead of minting a code."""
@@ -713,11 +790,24 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
         written = write_backend_code(backend, handle, meta, origin, lambda code: write(code, backend.name))
         if written is not None:
             return written
+        # No authenticator code: a code the site emailed, fetched by the host (Iris fork).
+        mailed = _mail_code(handle, meta, origin, effective_task_id)
+        if mailed:
+            return write(mailed, "mail")
     prompt = get_code_prompt_callback()
+    # Upstream keys can_prompt_here on the callback about to be used: a chat surface installs only
+    # the code prompt, so the bare call (the unlock prompt) would read "nobody can answer" there.
+    if (effective_task_id, handle) in _MAIL_MISSED and (prompt is None or not can_prompt_here(prompt)):
+        return json.dumps({"success": False, "error_type": "no_mail_code",
+                           "error": (f"No new code mail from {site} arrived within 2 minutes of this sign-in. If the page "
+                                     "offers to send the code again (Resend), press it once, then call "
+                                     "browser_vault action=enter_code again with the same handle. Don't retry more than twice.")})
     if prompt is None or not can_prompt_here(prompt):
         return json.dumps({"success": False, "error_type": "prompt_unavailable",
                            "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
-                                     "Save an authenticator key for this login so codes can be generated automatically.")})
+                                     "Save an authenticator key for this login so codes can be generated automatically; "
+                                     "a code sent by email is read automatically only when the host is set up for it and "
+                                     "the mail arrived after the login was filled.")})
     try:
         code = (prompt(site, "") or "").strip().replace(" ", "").replace("-", "")
     except VaultPromptUnavailable:
@@ -1163,6 +1253,14 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     from agent.vault_backends import UnlockRequired
     from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
+    if meta.kind == "login" and getattr(meta, "code_only", False):
+        # Iris fork: nothing to fill, the site signs in with a code. Mail that arrives from now on counts.
+        _LAST_FILL[(effective_task_id, handle)] = time.time()
+        return json.dumps({"success": True, "filled_fields": 0, "backend": backend.name, "kind": "login",
+                           "origin": page_origin, "code_only": True,
+                           "next": (f"This login has no password. Type {meta.identifier!r} into the email field yourself, "
+                                    "press the button that sends a code, then call browser_vault action=enter_code with this handle.")})
+
     # ── Inspect + classify page controls ────────────────────────────────────
     inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
     if not inspect.get("success"):
@@ -1257,6 +1355,8 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
 
     out = {"success": True, "filled_fields": landed, "backend": backend.name,
            "kind": meta.kind, "origin": page_origin}
+    if landed and meta.kind == "login":
+        _LAST_FILL[(effective_task_id, handle)] = time.time()  # Iris fork: mailed codes must arrive after this
     if meta.kind == "login":
         # The read-back passed, so every targeted field holds its value: the identifier was filled
         # exactly when one was targeted.
@@ -1303,7 +1403,8 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
         "user confirms, address fields; refused unless the page "
         "origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, "
         "Hermes saves and fills it); enter_code (a one-time/2FA code after the password: generated from a saved "
-        "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
+        "authenticator key, read from the mailbox when the host is set up for it, or asked of the user; "
+        "no_code_field means approve on their device); unlock (backend: "
         "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
         "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
         "payment_declined."

@@ -56,7 +56,7 @@ def test_concurrent_tools_never_produce_a_negative_remainder():
 
 def test_a_human_wait_is_split_out_of_the_tool_that_sat_on_it():
     """The split that makes the other three honest, read from the runtime's own accounting."""
-    from tools.approval_human_wait import human_wait_window
+    from approval.human_wait import human_wait_window
 
     tl.start_turn("t1")
     started = time.monotonic()
@@ -70,7 +70,7 @@ def test_a_human_wait_is_split_out_of_the_tool_that_sat_on_it():
 
 
 def test_a_wait_before_the_turn_started_is_not_charged_to_it():
-    from tools.approval_human_wait import human_wait_window
+    from approval.human_wait import human_wait_window
 
     with human_wait_window():
         time.sleep(0.15)
@@ -79,8 +79,8 @@ def test_a_wait_before_the_turn_started_is_not_charged_to_it():
 
 
 def test_another_sessions_wait_is_not_charged_to_this_turn():
-    from tools.approval_context import reset_current_session_key, set_current_session_key
-    from tools.approval_human_wait import human_wait_window
+    from approval.context import reset_current_session_key, set_current_session_key
+    from approval.human_wait import human_wait_window
 
     token = set_current_session_key("session-a")
     try:

@@ -1513,7 +1513,7 @@ def _legacy_approval_body(self, run_id, body):
     owned = run_admission(self, run_id)
     if owned is None:
         return body
-    from tools.approval import canonical_approval_choice  # the one alias map (lazy, as above)
+    from approval.gate import canonical_approval_choice  # the one alias map (lazy, as above)
     choice = canonical_approval_choice(body.get('choice') or '')
     return {'request_id': request_id, 'execution_generation': owned[1]['generation'], 'choice': choice}
 
