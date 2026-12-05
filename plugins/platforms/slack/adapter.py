@@ -6080,6 +6080,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             await self.handle_message(MessageEvent(
                 text=value, message_type=MessageType.TEXT, source=source, raw_message=body,
                 message_id=str(action.get("action_ts") or msg_ts),
+                # A card button is the agent's text, not the person typing: it never runs a gateway
+                # command (/approve, /stop, ...) or answers a pending approval/clarify by its words.
+                # Approvals are answered only on their own request-bound cards (Codex 2026-12-05).
+                allow_gateway_control=False,
                 # No metadata: native admission refuses any non-WhatsApp event that carries some
                 # ("invalid_params"), so the click never reached the agent. Team, channel and
                 # thread are on ``source`` already.
