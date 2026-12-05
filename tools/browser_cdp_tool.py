@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import traceback
 from typing import Any, Callable, Dict, Optional
 
@@ -124,6 +125,38 @@ def _run_async(coro):
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result()
     return asyncio.run(coro)
+
+
+# Iris fork: the tab this task last drove through browser_cdp, per profile home and task:
+# (endpoint, target_id). browser_vault reads it when no browser_exec session exists, so a fill lands in
+# the tab the agent is working in, never in a tab picked from the list (tools/browser_vault_tool.py).
+_LAST_TARGETS: dict[tuple[str, str], tuple[str, str]] = {}
+_LAST_TARGETS_LOCK = threading.Lock()
+
+
+def _last_target_key(task_id: Optional[str]) -> tuple[str, str]:
+    from hermes_constants import hermes_home_key
+    return hermes_home_key(), task_id or "default"
+
+
+def _note_used_target(task_id: Optional[str], endpoint: str, method: str, params: dict[str, Any],
+                      target_id: Optional[str], result: Any) -> None:
+    """Remember the tab a successful call drove: its ``target_id``, the tab ``Target.createTarget``
+    opened or the one ``Target.activateTarget`` brought forward."""
+    used = target_id
+    if method == "Target.createTarget" and isinstance(result, dict):
+        used = str(result.get("targetId") or "") or None
+    elif method == "Target.activateTarget":
+        used = str(params.get("targetId") or "") or None
+    if used:  # a closed tab stays recorded: the vault then refuses instead of choosing another tab
+        with _LAST_TARGETS_LOCK:
+            _LAST_TARGETS[_last_target_key(task_id)] = (endpoint, used)
+
+
+def last_used_record(task_id: Optional[str]) -> Optional[tuple[str, str]]:
+    """``(endpoint, target_id)`` this task last drove, on whichever endpoint, or None."""
+    with _LAST_TARGETS_LOCK:
+        return _LAST_TARGETS.get(_last_target_key(task_id))
 
 
 def _resolve_cdp_endpoint() -> str:
@@ -432,6 +465,7 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
                      redact_cdp_url("".join(traceback.format_exception(exc))).rstrip())
         return tool_error(f"Unexpected error: {type(exc).__name__}: {redact_cdp_url(exc)}", method=method)
 
+    _note_used_target(effective_task_id, endpoint, method, call_params, target_id, result)
     payload: dict[str, Any] = {"success": True, "method": method, "result": _redact_cdp_method_result(method, result)}
     if target_id:
         payload["target_id"] = target_id

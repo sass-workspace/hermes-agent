@@ -30,6 +30,7 @@ autofill (kernel-login-autofill.ts / fill_from_vault.ts).
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -245,20 +246,22 @@ def _ensure_supervisor(task_id: str):
     the task's session CDP endpoint when none is running. None when no endpoint is known; a fill then
     refuses rather than touching argv."""
     from browser.supervisor import SUPERVISOR_REGISTRY
+    from browser.session import session_for_task
 
+    if not session_for_task(task_id):
+        # Iris fork: bot profiles disable browser_exec (it runs model Python as the gateway's user) and
+        # browse their own Chrome with browser_cdp on ``browser.cdp_url``: the vault works on the ONE tab
+        # browser_cdp last drove in this task (else the only web page), pinned for the whole action.
+        from browser.session_cdp import get_cdp_override_raw
+        if get_cdp_override_raw():
+            pinned = _cdp_tab_supervisor(task_id)
+            return pinned if isinstance(pinned, _PinnedTabSupervisor) else None
     supervisor = SUPERVISOR_REGISTRY.get(task_id)
     if supervisor is not None:
         return supervisor
-    from browser.session import session_for_task
     from browser.session_cdp import get_dialog_policy_config, resolve_cdp_override
 
     cdp_url = str(session_for_task(task_id).get("cdp_url") or "")
-    if not cdp_url:
-        # Iris fork: bot profiles disable browser_exec (it runs model Python as the gateway's user) and
-        # browse their own Chrome with browser_cdp on ``browser.cdp_url``. Attach the supervisor there,
-        # so the vault fills over the same socket path as a browser_exec session.
-        from browser.session_cdp import get_cdp_override_raw
-        cdp_url = get_cdp_override_raw()
     if not cdp_url:
         return None
     policy, timeout_s = get_dialog_policy_config()
@@ -268,6 +271,120 @@ def _ensure_supervisor(task_id: str):
     except Exception as exc:  # health: allow BLE001 -- a failed attach is reported as supervisor_required
         logger.debug("vault fill: supervisor attach to the task's session failed (%s)", exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Iris fork: the vault on the browser_cdp tab when no browser_exec session exists
+# ---------------------------------------------------------------------------
+# One tab per vault action: the one this task last drove through browser_cdp (on this endpoint), else the
+# only web page open. A recorded tab that is gone, several tabs with none driven, or no web page: refused
+# (``tab_ambiguous``); another tab on the same site is never chosen in its place.
+
+_TAB_PIN: ContextVar[Optional[dict]] = ContextVar("browser_vault_cdp_tab", default=None)
+
+
+class _TabRefusal(str):
+    """Why the vault has no tab on the browser_cdp path."""
+
+
+class _PinnedTabSupervisor:
+    """The task's supervisor, restricted to one target: ``focus_page`` never moves to another tab."""
+
+    def __init__(self, supervisor: Any, target_id: str, endpoint: str):
+        self._sup, self.target_id, self.endpoint = supervisor, target_id, endpoint
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sup, name)
+
+    def _target_url(self) -> Optional[str]:
+        from tools.browser_cdp_tool import _cdp_call, _run_async
+        try:
+            infos = _run_async(_cdp_call(self.endpoint, "Target.getTargets", {}, None, 5.0)).get("targetInfos") or []
+        except Exception:  # health: allow BLE001 -- an unreadable browser is a refusal
+            return None
+        return next((str(t.get("url") or "") for t in infos if t.get("targetId") == self.target_id), None)
+
+    def focus_page(self, origin: str | tuple[str, ...], *, accept: Optional[str] = None,
+                   timeout: float = 10.0) -> dict[str, Any]:
+        wanted = (origin,) if isinstance(origin, str) else tuple(origin)
+        url = self._target_url()
+        if url is None:
+            return {"ok": False, "error": "the tab browser_cdp last used is closed"}
+        if "" not in wanted and (not url.startswith(("http://", "https://")) or normalize_origin(url) not in wanted):
+            return {"ok": False, "error": "the tab browser_cdp last used is on another site"}
+        self._sup.set_driven_target(self.target_id)  # upstream: the driven tab is the only candidate
+        return self._sup.focus_page(origin, accept=None, timeout=timeout)
+
+
+def _pick_cdp_tab(task_id: str) -> Optional[_PinnedTabSupervisor | _TabRefusal]:
+    from browser.session_cdp import get_dialog_policy_config
+    from browser.supervisor import SUPERVISOR_REGISTRY
+    from tools.browser_cdp_tool import _cdp_call, _resolve_cdp_endpoint, _run_async, last_used_record
+
+    endpoint = _resolve_cdp_endpoint()
+    if not endpoint.startswith(("ws://", "wss://")):
+        return None
+    try:
+        infos = _run_async(_cdp_call(endpoint, "Target.getTargets", {}, None, 5.0)).get("targetInfos") or []
+    except Exception as exc:  # health: allow BLE001 -- an unreadable browser is a refusal
+        logger.debug("vault: reading the CDP targets failed (%s)", type(exc).__name__)
+        return _TabRefusal("Could not read the browser's tabs over CDP; check that the browser is running.")
+    pages = [t for t in infos if t.get("type") == "page"]
+    recorded = last_used_record(task_id)
+    if recorded:  # the task chose a tab: that one or nothing, never another one in its place
+        if recorded[0] != endpoint or not any(t.get("targetId") == recorded[1] for t in pages):
+            return _TabRefusal("The tab browser_cdp last used in this task is closed, or the browser restarted. "
+                               "Use browser_cdp with the login tab's target_id, then retry.")
+        target = recorded[1]
+    else:
+        web = [t for t in pages if str(t.get("url") or "").startswith(("http://", "https://"))]
+        if not web:
+            return _TabRefusal("No web page is open in the browser. Open the login page with browser_cdp first.")
+        if len(web) > 1:
+            return _TabRefusal(f"{len(web)} tabs are open and browser_cdp hasn't worked in any of them in this task, "
+                               "so the vault won't pick one. Use browser_cdp with the login tab's target_id (for "
+                               "example Runtime.evaluate of location.href), or close the other tabs, then retry.")
+        target = str(web[0]["targetId"])
+    policy, timeout_s = get_dialog_policy_config()
+    try:
+        sup = SUPERVISOR_REGISTRY.get_or_start(task_id=task_id, cdp_url=endpoint, dialog_policy=policy,
+                                               dialog_timeout_s=timeout_s)
+    except Exception as exc:  # health: allow BLE001 -- a failed attach is a refusal
+        logger.debug("vault: supervisor attach failed (%s)", type(exc).__name__)
+        return _TabRefusal("Could not attach to the browser over CDP.")
+    pinned = _PinnedTabSupervisor(sup, target, endpoint)
+    if not pinned.focus_page("").get("ok"):  # the page session now sits on the pinned tab, not the first one
+        return _TabRefusal("Could not attach to the tab browser_cdp last used. Use browser_cdp on the login tab, then retry.")
+    return pinned
+
+
+def _cdp_tab_supervisor(task_id: str) -> Optional[_PinnedTabSupervisor | _TabRefusal]:
+    """The pinned tab of the current vault action (picked on first use), or a fresh pick outside one."""
+    pin = _TAB_PIN.get()
+    if pin is None:
+        return _pick_cdp_tab(task_id)
+    if task_id not in pin:
+        pin[task_id] = _pick_cdp_tab(task_id)
+    return pin[task_id]
+
+
+def _pin_cdp_tab(fn):
+    """Pin one tab for the whole vault action (a nested call, save_login → fill, shares the pin)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if _TAB_PIN.get() is not None:
+            return fn(*args, **kwargs)
+        token = _TAB_PIN.set({})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _TAB_PIN.reset(token)
+    return wrapper
+
+
+def _tab_refusal(task_id: str) -> Optional[str]:
+    pinned = (_TAB_PIN.get() or {}).get(task_id)
+    return str(pinned) if isinstance(pinned, _TabRefusal) else None
 
 
 def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
@@ -439,6 +556,8 @@ def _unreadable_page_refusal(task_id: str, no_page_error: str) -> dict[str, Any]
     cannot read (Lightpanda, whose single page the supervisor never binds) would otherwise be told to
     open a login page that is already open. ``no_page_error`` is the text when the browser is fine, and
     when no browser is open yet (no session record): then no page is open either."""
+    if (refusal := _tab_refusal(task_id)) is not None:  # Iris fork: no unambiguous browser_cdp tab
+        return {"success": False, "error_type": "tab_ambiguous", "error": refusal}
     if _page_backend(task_id) is None:
         # health: allow PLC0415 -- browser.session loads the config module; tool registration imports this file
         from browser.session import session_for_task
@@ -574,6 +693,7 @@ def browser_vault_unlock(backend_name: str) -> str:
     return json.dumps({"success": True, "backend": backend.name})
 
 
+@_pin_cdp_tab
 def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> str:
     """Ask the user (masked prompt on their surface) for the login of the CURRENT page, store it in the local
     vault bound to that origin, and fill the login at once. The values never enter the conversation."""
@@ -719,6 +839,7 @@ def _saved_login(handle: str) -> tuple[Any, Any]:
 
 
 @plugin_errors_as_refusal
+@_pin_cdp_tab
 def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) -> str:
     """Second factor: fill the one-time code the CURRENT page asks for. If the saved login (``handle``) has an
     authenticator seed, the code is minted server-side and nobody is asked; otherwise the user is prompted on
@@ -820,6 +941,7 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
 
 
 @plugin_errors_as_refusal
+@_pin_cdp_tab
 def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_identifier: bool = True) -> str:
     """Fill the current page's login from a vault handle: the identifier and the password.
 
