@@ -121,7 +121,7 @@ def test_a_timeout_keeps_the_card_answerable_where_the_adapter_can():
 
 def test_a_cancelled_clarify_is_retired_never_kept():
     """A stop or reset is not a timeout: the card loses its buttons as before."""
-    from tools import clarify_gateway as cm
+    from approval import clarify_gateway as cm
     adapter = _KeepAdapter()
     _reply, _labels = _run_clarify(adapter, answers=(cm.CANCELLED,))
     assert adapter.kept == [] and len(adapter.retired) == 1
@@ -130,9 +130,9 @@ def test_a_cancelled_clarify_is_retired_never_kept():
 def test_a_waiter_cleared_before_its_time_is_not_a_timeout():
     """A stop or reset while the card is sent clears the waiter early; it reads "did not
     respond" like a timeout, but the card is retired, never kept (Codex pass 2)."""
-    from tools import clarify_gateway as cm
+    from approval import clarify_gateway as cm
     adapter = _KeepAdapter()
-    with patch("tools.clarify_gateway.get_clarify_timeout", return_value=60.0), \
+    with patch("approval.clarify_gateway.get_clarify_timeout", return_value=60.0), \
             patch.object(cm, "wait_for_response", return_value=None):
         from gateway.run_turn_runner import TurnRunner
         runner = object.__new__(TurnRunner)

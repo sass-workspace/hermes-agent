@@ -1876,30 +1876,28 @@ class TestOwnEchoRetryEdges:
         result = json.loads(session_search(query=query, db=db, persistence=persistence, current_session_id="s_cur"))
         assert [r["session_id"] for r in result["results"]] == ["s_past"], result
         assert "hidden_same_lineage" not in result, result
-=======
 
 class TestOwnProfileOnly:
     """elbDev fork: ``session_search.own_profile_only`` keeps a profile to its own sessions."""
 
-    def test_another_profile_is_refused_when_switched_on(self, db, tmp_path, monkeypatch):
+    def test_another_profile_is_refused_when_switched_on(self, db, persistence, tmp_path, monkeypatch):
         import tools.session_search_tool as tool
         other_home = tmp_path / "scout_home"
         other_home.mkdir()
-        other = SessionDB(other_home / "state.db")
-        other.create_session("s_scout", source="cli")
-        other.append_message("s_scout", role="user", content="secret")
-        other._conn.commit()
+        other = storage_handle(other_home)
+        seed_session(other, "s_scout", "cli")
+        seed_messages(other, "s_scout", {"role": "user", "content": "secret"})
         from hermes_cli import profiles as profiles_mod
         monkeypatch.setattr(profiles_mod, "normalize_profile_name", lambda n: n)
         monkeypatch.setattr(profiles_mod, "validate_profile_name", lambda n: None)
         monkeypatch.setattr(profiles_mod, "profile_exists", lambda n: True)
         monkeypatch.setattr(profiles_mod, "get_profile_dir", lambda n: other_home)
         monkeypatch.setattr(tool, "_own_profile_only", lambda: True)
-        result = json.loads(session_search(session_id="s_scout", profile="scout", db=db))
+        result = json.loads(session_search(session_id="s_scout", profile="scout", db=db, persistence=persistence))
         assert result["success"] is False
         assert "secret" not in json.dumps(result)
         monkeypatch.setattr(tool, "_own_profile_only", lambda: False)
-        allowed = json.loads(session_search(session_id="s_scout", profile="scout", db=db))
+        allowed = json.loads(session_search(session_id="s_scout", profile="scout", db=db, persistence=persistence))
         assert allowed["success"] is True
 
     def test_the_switch_reads_the_profile_config(self, monkeypatch):

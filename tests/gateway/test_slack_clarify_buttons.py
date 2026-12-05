@@ -241,7 +241,7 @@ class TestSlackSendClarify:
 
     @staticmethod
     async def _late_setup(cid, ts, choices, update=None):
-        from tools import clarify_gateway as cm
+        from approval import clarify_gateway as cm
         adapter = _make_adapter()
         _attach_auth_runner(adapter)
         client = adapter._team_clients["T1"]
@@ -308,7 +308,7 @@ class TestSlackSendClarify:
     async def test_a_click_after_the_waiter_ended_shows_expiry_and_no_buttons(self):
         """The waiter ended (timeout or stop) before the gateway retired the card: the click
         can't tell which, so it shows expiry; no reply buttons appear (Codex pass 2)."""
-        from tools import clarify_gateway as cm
+        from approval import clarify_gateway as cm
         adapter, client = await self._late_setup("cid-race", "1.7", ["a", "b"])
         with cm._lock:
             cm._entries.pop("cid-race", None)

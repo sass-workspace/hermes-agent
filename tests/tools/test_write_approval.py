@@ -442,7 +442,7 @@ def no_session_env(monkeypatch):
 
 
 def test_staged_record_names_the_bound_session_and_chat(hermes_home, no_session_env):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
     from approval.context import reset_current_observability_context, set_current_observability_context
 
     tokens = set_current_observability_context(turn_id="t1", tool_call_id="c1", session_id="sess-chat-1")
@@ -458,7 +458,7 @@ def test_staged_record_names_the_bound_session_and_chat(hermes_home, no_session_
 
 
 def test_staged_record_falls_back_to_the_session_env(hermes_home, monkeypatch):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     monkeypatch.setenv("HERMES_SESSION_ID", "sess-env-2")
     record = wa.stage_write("skills", {"action": "create", "name": "s"}, summary="s", origin="foreground")
@@ -466,7 +466,7 @@ def test_staged_record_falls_back_to_the_session_env(hermes_home, monkeypatch):
 
 
 def test_staged_record_without_a_session_is_null(hermes_home, no_session_env):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     record = wa.stage_write("memory", {"action": "add", "target": "user", "content": "x"},
                             summary="x", origin="foreground")
@@ -477,7 +477,7 @@ def test_staged_record_without_a_session_is_null(hermes_home, no_session_env):
 
 def test_staged_record_in_a_cron_run_is_cron(hermes_home, no_session_env):
     from cron.execution_identity import enter_cron_execution, exit_cron_execution
-    from tools import write_approval as wa
+    from approval import write_approval as wa
     from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
 
     token = enter_cron_execution({"id": "job1", "name": "Nightly"}, "exec1", {"source": "builtin"})
@@ -496,7 +496,7 @@ def test_staged_record_in_a_cron_run_is_cron(hermes_home, no_session_env):
 
 
 def test_staged_record_from_the_review_fork_is_background_review(hermes_home, no_session_env):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
     from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
 
     token = set_current_write_origin("background_review")
@@ -512,7 +512,7 @@ def test_memory_tool_staging_records_its_source(hermes_home, no_session_env, mon
     """The real staging path (memory tool, headless) writes the keys."""
     from approval.context import reset_current_observability_context, set_current_observability_context
     from tools.memory_tool import MemoryStore, memory_tool
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _set_approval("memory", True)
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
@@ -532,7 +532,7 @@ def test_records_without_source_keys_still_read_and_approve(hermes_home):
     """Records staged by an older build lack the keys; every reader keeps working."""
     from hermes_cli.write_approval_commands import handle_pending_subcommand
     from tools.memory_tool import MemoryStore
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     path = wa._pending_path("memory", "old00001")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -555,7 +555,7 @@ def test_inline_memory_write_names_the_agents_session(hermes_home, no_session_en
 
     from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
     from tools.memory_tool import MemoryStore
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _set_approval("memory", True)
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")

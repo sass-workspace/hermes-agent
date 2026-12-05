@@ -23,7 +23,7 @@ def _turn_runner(owner, ref):
     from gateway.run_turn_runner import TurnRunner
     turn = object.__new__(TurnRunner)
     turn._ctx = SimpleNamespace(_native_slack_task_cards=False, _voice_ack_guild=[None], progress_mode='off')
-    turn._approval_owner = (owner, ref.session_id, owner.db.get_session(ref.session_id)['runtime_generation'])
+    turn._approval_owner = (owner, ref.session_id, owner.persistence.sessions.get(ref.session_id).runtime_generation)
     return turn
 
 
@@ -62,7 +62,7 @@ def test_the_clarify_opt_in_is_an_admission_setting(api, owner):
 @pytest.mark.asyncio
 async def test_iris_client_sees_waiting_for_input_and_answers_by_clarify_id(api, owner):
     from gateway.platforms.api_server_authority_runs import run_projection
-    from tools import clarify_gateway
+    from approval import clarify_gateway
     admitted = admit_api_turn(api, session_id='iris-clarify', request_id='run_iris', user_message='hello',
                               conversation_history=[], clarify=True)
     _, ref, _row = admitted
@@ -122,12 +122,11 @@ def test_a_pending_approval_reads_and_answers_in_the_fork_shape(api, owner):
     ``{choice}`` / ``{choice, request_id}`` map onto upstream's exact answer body."""
     from gateway.platforms.api_server_authority_runs import run_projection
     from gateway.platforms.api_server_runs import _legacy_approval_body
-    from hermes_state_runtime import claim_session_input
     _, ref, _ = admit_api_turn(api, session_id='iris-approval', request_id='run_appr', user_message='hello',
                                conversation_history=[])
-    row = claim_session_input(owner.db, epoch=owner.epoch, session_id=ref.session_id)
+    row = owner.persistence.admissions.claim(epoch=owner.epoch, session_id=ref.session_id)
     live = owner.sessions[ref.session_id]
-    owner.register_approval(ref.session_id, row['generation'], live.route,
+    owner.register_approval(ref.session_id, row.generation, live.route,
                             {'request_id': 'approve-me', 'command': 'rm -rf build', 'description': 'delete'})
     live.controls.remote_responders['approve-me'] = lambda *answer: None
     projected = run_projection(api, 'run_appr')
@@ -135,13 +134,13 @@ def test_a_pending_approval_reads_and_answers_in_the_fork_shape(api, owner):
     assert projected['approval']['request_id'] == 'approve-me'
     assert projected['approval']['command'] == 'rm -rf build'
     mapped = _legacy_approval_body(api, 'run_appr', {'choice': 'approve', 'request_id': 'approve-me'})
-    assert mapped == {'request_id': 'approve-me', 'execution_generation': row['generation'], 'choice': 'once'}
+    assert mapped == {'request_id': 'approve-me', 'execution_generation': row.generation, 'choice': 'once'}
     assert _legacy_approval_body(api, 'run_appr', {'choice': 'deny', 'request_id': 'approve-me'})['choice'] == 'deny'
     # Never guessed: a delayed id-less answer to one approval must not approve the next.
     assert _legacy_approval_body(api, 'run_appr', {'choice': 'once'}) == {'choice': 'once'}
     # The mapping never prunes pending controls (it reads no projection).
-    assert [p['prompt_id'] for p in live.controls.snapshot(ref.session_id, row['generation'])] == ['approve-me']
-    exact = {'request_id': 'approve-me', 'execution_generation': row['generation'], 'choice': 'once'}
+    assert [p['prompt_id'] for p in live.controls.snapshot(ref.session_id, row.generation)] == ['approve-me']
+    exact = {'request_id': 'approve-me', 'execution_generation': row.generation, 'choice': 'once'}
     assert _legacy_approval_body(api, 'run_appr', exact) is exact
     assert _legacy_approval_body(api, 'run_unknown', {'choice': 'once', 'request_id': 'x'}) == {'choice': 'once', 'request_id': 'x'}
 

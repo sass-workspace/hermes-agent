@@ -1948,7 +1948,7 @@ class TestTwoFactor:
         meta = store.add_item("login", "access", {"identifier_type": "email", "identifier": "ms@example.com", "code_only": True},
                               origin="https://team.cloudflareaccess.com")
         with patch("agent.vault_store.get_vault_store", return_value=store), \
-             patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: "https://team.cloudflareaccess.com"), \
+             patch.object(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: browser_vault_tool._CheckedPage("https://team.cloudflareaccess.com", None)), \
              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=AssertionError("nothing may be filled")):
             out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t9"))
             listed = json.loads(browser_vault_tool.browser_vault_list())

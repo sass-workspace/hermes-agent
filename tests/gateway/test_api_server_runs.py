@@ -2396,7 +2396,7 @@ async def test_stop_by_key_latches_before_its_admission_lookup(tmp_path, monkeyp
 @pytest.mark.asyncio
 async def test_refused_admission_after_a_stop_keeps_the_key_closed(tmp_path, monkeypatch):
     from gateway import session_api_turn
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence import AuthorityRefusal as RuntimeStoreError
     from tests.gateway.test_api_unknown_resolution import _AUTH_HEADERS
 
     async def answer(event):

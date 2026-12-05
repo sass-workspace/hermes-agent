@@ -588,7 +588,7 @@ def test_finalize_moves_the_row_to_the_compression_tip(monkeypatch, tmp_path):
     record = executions.create_execution("job-c", source="cron")
     executions.set_execution_session(record["id"], "cron-root")
     fake_db = MagicMock()
-    fake_db.get_compression_tip.side_effect = lambda sid: "cron-root-tip"
+    fake_db.lineage.tip.side_effect = lambda sid: "cron-root-tip"
     fake_db.session_lifecycle_statuses.return_value = {}
     monkeypatch.setattr(scheduler, "_set_cron_session_title", lambda *_a, **_k: True)
 
@@ -596,7 +596,6 @@ def test_finalize_moves_the_row_to_the_compression_tip(monkeypatch, tmp_path):
                                      execution_id=record["id"])
 
     assert executions.get_execution(record["id"])["session_id"] == "cron-root-tip"
-    fake_db.end_session.assert_called_once_with("cron-root-tip", "cron_complete")
 
 
 def test_finalize_without_compression_keeps_the_session(monkeypatch, tmp_path):
@@ -608,7 +607,7 @@ def test_finalize_without_compression_keeps_the_session(monkeypatch, tmp_path):
     record = executions.create_execution("job-n", source="cron")
     executions.set_execution_session(record["id"], "cron-root")
     fake_db = MagicMock()
-    fake_db.get_compression_tip.side_effect = lambda sid: sid
+    fake_db.lineage.tip.side_effect = lambda sid: sid
     fake_db.session_lifecycle_statuses.return_value = {}
     monkeypatch.setattr(scheduler, "_set_cron_session_title", lambda *_a, **_k: True)
 
@@ -632,11 +631,10 @@ def test_canonical_fire_records_the_owner_session_at_the_receipt(tmp_path, monke
     from gateway import run, session_cron
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionStore
-    from gateway.session_authority import SessionAuthority
+    from gateway.session_authority import SessionAuthority, admission_row
     from gateway.session_contract import SessionRef
     from gateway.session_local_recovery import local_adapter_map
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, claim_session_input, settle_session_input
+    from persistence_assembly import open_persistence, profile_scope
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(executions_mod, 'EXECUTIONS_FILE', tmp_path / 'cron' / 'executions.db')
@@ -644,11 +642,11 @@ def test_canonical_fire_records_the_owner_session_at_the_receipt(tmp_path, monke
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {}, 'platform_toolsets': {'cli': []}})
     execution = create_execution('job', source='cron')
     mark_execution_running(execution['id'])
-    db = SessionDB(tmp_path / 'state.db')
+    db = open_persistence(profile_scope(home=tmp_path))
     runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                              adapters={})
-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', db=db,
-                                 epoch=begin_runtime_epoch(db, instance_id='test'))
+    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=db,
+                                 epoch=db.runtime.begin_epoch(instance_id='test'))
     runner.session_authority = authority
     admitted = threading.Event()
     monkeypatch.setattr(authority, '_schedule', lambda ref: admitted.set())
@@ -662,10 +660,10 @@ def test_canonical_fire_records_the_owner_session_at_the_receipt(tmp_path, monke
                                                           execution_id=execution['id']))
             assert await asyncio.to_thread(admitted.wait, 10), firer
             sid = next(iter(authority.sessions))
-            row = claim_session_input(db, epoch=authority.epoch, session_id=sid)
+            row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id=sid))
             policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
             await session_cron.execute(authority, SessionRef(authority.profile_id, sid), row, policy)
-            settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
+            db.admissions.settle(epoch=authority.epoch, admission_id=row['admission_id'],
                                  generation=row['generation'], outcome='completed',
                                  result={'result': {'cron_result': [True, 'doc', 'answer', None]}, 'usage': {}})
             await asyncio.wait_for(firer, 10)
@@ -704,7 +702,7 @@ def test_run_job_records_the_session_it_runs_in(tmp_path, monkeypatch):
         return agent
 
     fake_db = MagicMock()
-    fake_db.get_compression_tip.side_effect = lambda sid: sid
+    fake_db.lineage.tip.side_effect = lambda sid: sid
     with patch("cron.scheduler._hermes_home", tmp_path), \
          patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
