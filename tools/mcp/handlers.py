@@ -18,6 +18,7 @@ from tools.mcp import transport as _transport
 from tools.mcp.schema import _UTILITY_CAPABILITY_ATTRS, _build_utility_schemas, _normalize_name_filter, matches_name_filter
 from tools.mcp.models import _key_name, _key_scope, _parse_boolish, _resolve_tool_timeout, mcp_server_enabled
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
@@ -996,16 +997,77 @@ def _record_scope_trust(server_name: str, config: dict, scope: str) -> None:
         _record_cost_policy(server_name, config, key)
 
 
-def _track_mcp_tool_server(tool_name: str, server_name: str) -> None:
-    """Remember the exact raw MCP server that registered *tool_name*."""
+# Iris fork (PATCHES.md T8): (registry scope, registry tool name) -> raw server name, KEPT after
+# deregistration (bounded, oldest first out), so a call to a parked server's tool gets a precise verdict
+# instead of "Unknown tool". Scoped like the connection keys: two profiles' servers can share a tool name.
+_known_mcp_tool_owners: "OrderedDict[tuple, str]" = OrderedDict()
+_MAX_REMEMBERED_TOOL_OWNERS = 2000
+
+
+def _track_mcp_tool_server(tool_name: str, server_name: str, scope: Optional[str] = None) -> None:
+    """Remember the exact raw MCP server that registered *tool_name* (for *scope*'s overlay)."""
     with _store.lock:
         _store.tool_server_names[tool_name] = server_name
+        _known_mcp_tool_owners[(scope, tool_name)] = server_name
+        _known_mcp_tool_owners.move_to_end((scope, tool_name))
+        while len(_known_mcp_tool_owners) > _MAX_REMEMBERED_TOOL_OWNERS:
+            _known_mcp_tool_owners.popitem(last=False)
 
 
 def _forget_mcp_tool_server(tool_name: str) -> None:
-    """Forget MCP server provenance for a deregistered tool."""
+    """Forget MCP server provenance for a deregistered tool. Only the LIVE map is cleared: the known
+    owners keep the association, since a deregistered tool is exactly the name the model still calls."""
     with _store.lock:
         _store.tool_server_names.pop(tool_name, None)
+
+
+def _describe_unknown_mcp_tool(tool_name: str, scope: Optional[str] = None) -> Optional[str]:
+    """Unknown-tool resolver (``tools.registry``): explain a vanished MCP tool precisely, or None when
+    the name was never an MCP tool here. Says WHICH is true: connected but no longer offering the tool,
+    in connect backoff, parked and self-probing, reconnecting, or no connection in this process. Under a
+    profile multiplexer the verdict describes the DISPATCHING profile's connection."""
+    from tools.mcp.models import _mcp_registry_scope
+    current = _mcp_registry_scope()
+    mcp_scope = None if current is None else (scope or current)
+    with _store.lock:
+        server_name = _known_mcp_tool_owners.get((mcp_scope, tool_name))
+        if not server_name:
+            return None
+        server = _store.servers.get(_resolve_server_key(server_name, mcp_scope, current=False))
+        backoff_until = _store.connect_retry_after.get(_server_key(server_name, mcp_scope, current=False), 0.0)
+    if server is None:
+        return (f"MCP tool '{tool_name}' is not currently available. Its server '{server_name}' has no running "
+                f"connection in this process — it may have been removed from the MCP configuration, or failed to "
+                f"start. Ask the user to check `hermes mcp list` rather than assuming the capability does not exist.")
+    parked = bool(getattr(server, "_was_parked", False))
+    registered = list(getattr(server, "_registered_tool_names", None) or [])
+    if getattr(server, "session", None) is not None and not parked and registered:
+        return (f"MCP tool '{tool_name}' no longer exists on server '{server_name}'. The server is connected and "
+                f"serving {len(registered)} other tools, so this is not an outage — the tool was removed, renamed, "
+                f"or filtered out of the configuration since this conversation started. Do NOT retry it. Use the "
+                f"tools currently available, or ask the user to check the server's configuration.")
+    prefix = (f"MCP tool '{tool_name}' is temporarily unavailable: its server '{server_name}' is configured and "
+              f"known, but is not connected right now.")
+    dont_conclude = ("This is a transport outage, NOT a missing capability — do NOT tell the user that Hermes cannot "
+                     "do this, and do NOT look for another way to do it on the assumption the tool does not exist.")
+    remaining = int(backoff_until - time.monotonic())
+    if remaining > 0:
+        return (f"{prefix} It is in connect backoff after repeated failures and will retry in ~{max(1, remaining)}s. "
+                f"{dont_conclude} Wait for that window before retrying, or continue with other work.")
+    if parked:
+        return (f"{prefix} It parked after its reconnect attempts and self-probes about every "
+                f"{_models._PARKED_RETRY_INTERVAL}s, re-registering its tools as soon as it is back. {dont_conclude} "
+                f"Retry after that interval, or continue with other work meanwhile.")
+    return (f"{prefix} A reconnect is in progress. {dont_conclude} Wait a few seconds and retry this call ONCE. If "
+            f"it fails again, stop retrying and tell the user the '{server_name}' MCP server is not responding so "
+            f"they can check it.")
+
+
+try:
+    from tools.registry import registry as _tool_registry
+    _tool_registry.register_unknown_tool_resolver(_describe_unknown_mcp_tool)
+except Exception:  # never block import on the hook
+    logger.debug("Could not register the MCP unknown-tool resolver", exc_info=True)
 
 
 def _server_key_for_task(server) -> object:
@@ -1282,7 +1344,7 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
             is_async=False, description=c.schema.get("description") or "", scope=scope_value,
             execution_timeout=execution_timeout)
         if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
-            _track_mcp_tool_server(c.registry_name, name)
+            _track_mcp_tool_server(c.registry_name, name, scope_value)
             if scope_value is not None:
                 with _store.lock:
                     _store.tool_scopes.setdefault(key, set()).add(scope_value)
