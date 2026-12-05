@@ -363,6 +363,15 @@ class MCPServerTask:
                 "MCP server '%s': revived — session healthy again after parking (state: parked → connected)",
                 self.name,
             )
+        elif self._suspect_reason is not None:
+            # Iris fork (PATCHES.md T6f): the proof line for a recovery that never parked (a keepalive
+            # failure or a failed health check that one reconnect healed). Emitted only here, where the
+            # runtime itself accepts the session, so a log reader (BusinessOS mcp_watchdog) never reads
+            # "healthy" on less; without it such an episode looks like a silent failure.
+            logger.info(
+                "MCP server '%s': recovered — session healthy again after reconnect (state: degraded → connected)",
+                self.name,
+            )
         self._permanent_grace_used = self._teardown_race = self._reconnecting = False
         self._suspect_reason = None
 
