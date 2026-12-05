@@ -303,3 +303,47 @@ class TestClaimReleasedOnFailure:
 
         asyncio.run(scenario())
         assert len(delivered) == 1
+
+
+class TestMessageChangedWithoutEditedIsIgnored:
+    """Slack's own metadata changes (an AI-DM thread title stored on the root, unfurls,
+    reply counts) carry no ``edited.ts``. After a gateway restart the per-process
+    ``_processed_message_ts`` guard is empty, so such an echo of an old root used to be
+    admitted as a fresh user message under the root's ts."""
+
+    def _title_echo(self):
+        echo = _unfurl_event()
+        echo["channel_type"] = "im"
+        echo["message"].pop("attachments")
+        echo["message"].update(thread_ts=ORIGINAL_TS, reply_count=3,
+                               latest_reply="1787365500.000100")
+        return echo
+
+    def test_title_echo_on_old_root_after_restart_is_ignored(self):
+        delivered = []
+        adapter = _make_adapter(delivered)  # fresh process: nothing processed yet
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        echo = self._title_echo()
+        assert adapter._normalize_changed_message(echo) is None
+        asyncio.run(adapter._handle_slack_message(echo, _body()))
+        assert delivered == []
+
+    def test_empty_edited_ts_is_ignored(self):
+        adapter = _make_adapter([])
+        echo = self._title_echo()
+        echo["message"]["edited"] = {"user": USER}
+        assert adapter._normalize_changed_message(echo) is None
+
+    def test_user_edit_with_edited_ts_is_still_normalized(self):
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        edit = _unfurl_event()
+        edit["message"]["text"] = "<@U0BCLP7DB7B> edited text"
+        edit["message"]["edited"] = {"user": USER, "ts": "1787365412.000000"}
+        normalized = adapter._normalize_changed_message(edit)
+        assert normalized is not None
+        assert normalized["ts"] == ORIGINAL_TS
+        assert normalized["_slack_changed_event_ts"] == UNFURL_EVENT_TS
+        asyncio.run(adapter._handle_slack_message(edit, _body()))
+        assert len(delivered) == 1

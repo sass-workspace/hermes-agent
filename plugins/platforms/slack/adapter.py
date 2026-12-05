@@ -4530,16 +4530,21 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _normalize_changed_message(self, event: dict) -> Optional[dict]:
         """Turn a ``message_changed`` envelope into a plain message event.
-        None if malformed or the original was already routed to the agent. The edit's own ts rides
-        along as ``_slack_changed_event_ts`` for dedup."""
+        None if malformed, not a user edit, or the original was already routed to the agent. The
+        edit's own ts rides along as ``_slack_changed_event_ts`` for dedup."""
         updated_message = event.get("message")
         if not isinstance(updated_message, dict):
+            return None
+        # Only a user's own edit carries ``edited.ts``. Slack's metadata changes (assistant thread
+        # title stored on the root, unfurls, reply counts) don't; after a restart the per-process
+        # guard below has forgotten the root, so admitting them re-runs or conflicts on old roots.
+        edited = updated_message.get("edited")
+        edited_ts = str(edited.get("ts") or "") if isinstance(edited, dict) else ""
+        if not edited_ts:
             return None
         original_message_ts = str(updated_message.get("ts") or "")
         if original_message_ts and original_message_ts in self._processed_message_ts:
             return None
-        edited = updated_message.get("edited")
-        edited_ts = str(edited.get("ts") or "") if isinstance(edited, dict) else ""
         outer_event_ts = str(event.get("ts") or "")
         changed_event_ts = (
             str(event.get("event_ts") or edited_ts or "")

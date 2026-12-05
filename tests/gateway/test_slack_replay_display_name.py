@@ -55,9 +55,9 @@ async def _deliver(adapter, event):
         await asyncio.wait_for(asyncio.gather(*drains), 10)
 
 
-def _rows(authority):
+def _rows(authority, session_ids=None):
     from gateway.session_authority import admission_row
-    return [admission_row(row) for sid in authority.sessions
+    return [admission_row(row) for sid in (session_ids or authority.sessions)
             for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
 
 
@@ -77,6 +77,7 @@ async def test_slack_answered_root_restart_replay_preserves_identity(tmp_path, m
         assert [text for text in sent if 'home channel' not in text] == ['the answer']
         before = _rows(authority)
         assert len(before) == 1 and before[0]['status'] == 'terminal'
+        session_ids = list(authority.sessions)
     finally:
         runner.session_store.close_all_db_handles()
         authority.persistence.close()
@@ -105,12 +106,13 @@ async def test_slack_answered_root_restart_replay_preserves_identity(tmp_path, m
               'ts': '1793821400.000200', 'event_ts': '1793821400.000200', 'message': message}
     try:
         await _deliver(adapter, replay)
-        after = _rows(authority)
+        after = _rows(authority, session_ids)
         assert calls == [], 'neither the answered request nor a changed copy may execute again'
         assert after == before, 'replay must not alter or replace the committed admission'
         if change in ('identical', 'display-name'):
             assert sent == [], 'metadata-only replay must not emit an admission-conflict reply'
-            assert outcomes == [before[0]['admission_id']], 'must reconcile, not merely suppress the error'
+            # No ``edited.ts``: Slack's own metadata change, dropped before admission.
+            assert outcomes == [], 'a message_changed without edited.ts must not reach admission'
         else:
             assert outcomes == [('admission_conflict', ADMITTED_REQUEST_CONFLICT['field'])]
             assert sent == [ALREADY_ADMITTED_REPLY], 'meaningful conflicts remain visible'
